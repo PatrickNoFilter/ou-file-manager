@@ -8,6 +8,7 @@
 //! OU palette (see the `ou-theme` crate).
 
 mod fsops;
+mod icons;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use fsops::{human_size, Entry};
+use icons::{entry_icon_name, place_icon_name, IconTheme};
 use ou_theme::Palette;
 
 fn main() -> eframe::Result {
@@ -347,10 +349,24 @@ fn draw_side_icon(painter: &egui::Painter, r: Rect, icon: SideIcon, color: Color
     }
 }
 
-fn side_icon(ui: &mut egui::Ui, icon: SideIcon, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
-    let r = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
-    draw_side_icon(ui.painter(), r, icon, color);
+fn side_icon(
+    ui: &mut egui::Ui,
+    icon: SideIcon,
+    color: Color32,
+    texture: Option<egui::TextureHandle>,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
+    let r = Rect::from_center_size(rect.center(), Vec2::splat(22.0));
+    if let Some(tex) = texture {
+        ui.painter().image(
+            tex.id(),
+            r,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        draw_side_icon(ui.painter(), r, icon, color);
+    }
 }
 
 fn truncate(name: &str, max: usize) -> String {
@@ -580,7 +596,6 @@ enum Action {
     Properties(PathBuf),
     BookmarkCurrent,
     RemoveBookmark(PathBuf),
-    Zoom(f32),
     SetView(ViewMode),
     ToggleHidden,
     SortBy(SortKey),
@@ -600,6 +615,7 @@ struct FileManager {
     dialog: Option<Dialog>,
     error: Option<String>,
     bookmarks: Vec<PathBuf>,
+    icons: IconTheme,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -627,6 +643,7 @@ impl FileManager {
             dialog: None,
             error: None,
             bookmarks: load_bookmarks(),
+            icons: IconTheme::detect(),
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -780,7 +797,6 @@ impl FileManager {
                 self.bookmarks.retain(|b| b != &p);
                 save_bookmarks(&self.bookmarks);
             }
-            Action::Zoom(delta) => self.zoom = (self.zoom + delta).clamp(0.6, 2.0),
             Action::SetView(v) => self.view = v,
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
@@ -940,9 +956,6 @@ impl FileManager {
                     }
                     (egui::Key::H, true) => actions.push(Action::ToggleHidden),
                     (egui::Key::F5, _) => actions.push(Action::Refresh),
-                    (egui::Key::Plus, true) | (egui::Key::Equals, true) => actions.push(Action::Zoom(0.1)),
-                    (egui::Key::Minus, true) => actions.push(Action::Zoom(-0.1)),
-                    (egui::Key::Num0, true) => actions.push(Action::Zoom(0.0)),
                     _ => {}
                 }
             }
@@ -1025,16 +1038,6 @@ impl FileManager {
                         actions.push(Action::SetView(mode));
                         ui.close();
                     }
-                }
-                ui.separator();
-                if ui.button("Zoom In    Ctrl+=").clicked() {
-                    actions.push(Action::Zoom(0.1));
-                }
-                if ui.button("Zoom Out   Ctrl+-").clicked() {
-                    actions.push(Action::Zoom(-0.1));
-                }
-                if ui.button("Reset Zoom Ctrl+0").clicked() {
-                    actions.push(Action::Zoom(0.0));
                 }
                 ui.separator();
                 if ui
@@ -1181,12 +1184,6 @@ impl FileManager {
             if ui.selectable_label(self.view == ViewMode::Compact, "≣").on_hover_text("Compact").clicked() {
                 actions.push(Action::SetView(ViewMode::Compact));
             }
-            if ui.button("−").on_hover_text("Zoom out").clicked() {
-                actions.push(Action::Zoom(-0.1));
-            }
-            if ui.button("+").on_hover_text("Zoom in").clicked() {
-                actions.push(Action::Zoom(0.1));
-            }
             if ui
                 .selectable_label(self.show_hidden, "Hidden")
                 .on_hover_text("Show hidden files (Ctrl+H)")
@@ -1240,11 +1237,13 @@ impl FileManager {
         ui.add_space(2.0);
         for (label, path) in fsops::places() {
             let selected = current == path;
+            let tex = self.icons.texture(ui.ctx(), place_icon_name(&label), 22);
             ui.horizontal(|ui| {
                 side_icon(
                     ui,
                     place_icon(&label),
                     if selected { Color32::WHITE } else { palette.leaf },
+                    tex.clone(),
                 );
                 if ui.selectable_label(selected, &label).clicked() {
                     actions.push(Action::Navigate(path.clone()));
@@ -1254,11 +1253,13 @@ impl FileManager {
         let trash = home_dir().join(".local/share/Trash/files");
         if trash.is_dir() {
             let selected = current == trash;
+            let tex = self.icons.texture(ui.ctx(), "user-trash", 22);
             ui.horizontal(|ui| {
                 side_icon(
                     ui,
                     SideIcon::Trash,
                     if selected { Color32::WHITE } else { palette.leaf },
+                    tex.clone(),
                 );
                 if ui.selectable_label(selected, "Trash").clicked() {
                     actions.push(Action::Navigate(trash.clone()));
@@ -1276,11 +1277,13 @@ impl FileManager {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| b.display().to_string());
             let selected = current == *b;
+            let tex = self.icons.texture(ui.ctx(), "user-bookmarks", 22);
             ui.horizontal(|ui| {
                 side_icon(
                     ui,
                     SideIcon::Star,
                     if selected { Color32::WHITE } else { palette.leaf },
+                    tex.clone(),
                 );
                 if ui.selectable_label(selected, &label).clicked() {
                     actions.push(Action::Navigate(b.clone()));
@@ -1304,12 +1307,14 @@ impl FileManager {
             ui.label(RichText::new("Devices").strong().color(palette.leaf));
             ui.add_space(2.0);
             for dev in &devices {
+                let selected = dev.mountpoint.as_ref().map_or(false, |mp| current == *mp);
+                let tex = self.icons.texture(ui.ctx(), "drive-harddisk", 22);
                 ui.horizontal(|ui| {
-                    let selected = dev.mountpoint.as_ref().map_or(false, |mp| current == *mp);
                     side_icon(
                         ui,
                         SideIcon::Drive,
                         if selected { Color32::WHITE } else { palette.leaf },
+                        tex.clone(),
                     );
                     let resp = ui
                         .selectable_label(selected, truncate(&dev.label, 18))
@@ -1379,7 +1384,7 @@ impl FileManager {
         entry: &Entry,
         actions: &mut Vec<Action>,
     ) {
-        let row = ui.allocate_response(Vec2::new(ui.available_width(), 24.0 * self.zoom), Sense::click());
+        let row = ui.allocate_response(Vec2::new(ui.available_width(), 30.0 * self.zoom), Sense::click());
         let rect = row.rect;
         let selected = self.tab().selected.contains(&entry.path);
         let palette = self.palette;
@@ -1392,16 +1397,28 @@ impl FileManager {
         let dim = if selected { Color32::from_white_alpha(200) } else { palette.dim };
         let icon_rect = Rect::from_center_size(
             Pos2::new(rect.left() + 18.0, rect.center().y),
-            Vec2::splat(14.0 * self.zoom.min(1.3)),
+            Vec2::splat((24.0 * self.zoom).clamp(18.0, 34.0)),
         );
-        self.draw_icon(
-            ui.painter(),
-            icon_rect,
-            entry.is_dir,
-            if entry.is_dir { palette.leaf } else { palette.dim },
-        );
+        let icon_tex = self
+            .icons
+            .texture(ui.ctx(), entry_icon_name(entry), icon_rect.width() as u32);
+        if let Some(tex) = icon_tex {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            self.draw_icon(
+                ui.painter(),
+                icon_rect,
+                entry.is_dir,
+                if entry.is_dir { palette.leaf } else { palette.dim },
+            );
+        }
         ui.painter().text(
-            Pos2::new(rect.left() + 32.0, rect.center().y),
+            Pos2::new(rect.left() + 40.0, rect.center().y),
             Align2::LEFT_CENTER,
             truncate(
                 &if entry.is_symlink {
@@ -1480,9 +1497,9 @@ impl FileManager {
 
     fn icon_item(&mut self, ui: &mut egui::Ui, index: usize, entry: &Entry, actions: &mut Vec<Action>, compact: bool) {
         let cell = if compact {
-            Vec2::new(190.0 * self.zoom, 24.0 * self.zoom)
+            Vec2::new(205.0 * self.zoom, 28.0 * self.zoom)
         } else {
-            Vec2::new(104.0 * self.zoom, 82.0 * self.zoom)
+            Vec2::new(126.0 * self.zoom, 110.0 * self.zoom)
         };
         let resp = ui.allocate_exact_size(cell, Sense::click());
         let rect = resp.0;
@@ -1497,12 +1514,24 @@ impl FileManager {
         let icon_color = if entry.is_dir { palette.leaf } else { palette.dim };
         if compact {
             let icon = Rect::from_center_size(
-                Pos2::new(rect.left() + 14.0, rect.center().y),
-                Vec2::splat(13.0),
+                Pos2::new(rect.left() + 18.0, rect.center().y),
+                Vec2::splat(20.0),
             );
-            self.draw_icon(ui.painter(), icon, entry.is_dir, icon_color);
+            let tex = self
+                .icons
+                .texture(ui.ctx(), entry_icon_name(entry), icon.width() as u32);
+            if let Some(tex) = tex {
+                ui.painter().image(
+                    tex.id(),
+                    icon,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                self.draw_icon(ui.painter(), icon, entry.is_dir, icon_color);
+            }
             ui.painter().text(
-                Pos2::new(rect.left() + 26.0, rect.center().y),
+                Pos2::new(rect.left() + 36.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 truncate(
                     &if entry.is_symlink {
@@ -1517,12 +1546,24 @@ impl FileManager {
             );
         } else {
             let icon = Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.top() + 26.0 * self.zoom),
-                Vec2::splat(34.0 * self.zoom),
+                Pos2::new(rect.center().x, rect.top() + 36.0 * self.zoom),
+                Vec2::splat(56.0 * self.zoom),
             );
-            self.draw_icon(ui.painter(), icon, entry.is_dir, icon_color);
+            let tex = self
+                .icons
+                .texture(ui.ctx(), entry_icon_name(entry), icon.width() as u32);
+            if let Some(tex) = tex {
+                ui.painter().image(
+                    tex.id(),
+                    icon,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                self.draw_icon(ui.painter(), icon, entry.is_dir, icon_color);
+            }
             ui.painter().text(
-                Pos2::new(rect.center().x, rect.top() + 50.0 * self.zoom),
+                Pos2::new(rect.center().x, rect.top() + 76.0 * self.zoom),
                 Align2::CENTER_TOP,
                 truncate(
                     &if entry.is_symlink {
@@ -1796,6 +1837,7 @@ impl eframe::App for FileManager {
         if focused && !self.was_focused {
             self.palette = Palette::detect();
             self.palette.apply(ctx);
+            self.icons.reload(&icons::detect_icon_theme_name());
         }
         self.was_focused = focused;
 

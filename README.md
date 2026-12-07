@@ -9,7 +9,7 @@ City Blue automatically.
 ## Features
 
 - Tabs, back/forward/up history, breadcrumb and editable location bar
-- Three view modes: icons, details, compact; zoom
+- Three view modes: icons, details, compact
 - Multi-selection (Ctrl/Shift), select all / invert
 - Sidebar: places, bookmarks (persisted), all block devices from `lsblk`
   (mounted or not, mount via `udisksctl`), trash
@@ -40,7 +40,7 @@ sudo apt install ./dist/ou-file-manager_0.0.1_amd64.deb
 `F2` rename · `Delete` trash · `Shift+Delete` delete permanently ·
 `Ctrl+C/X/V` copy/cut/paste · `Ctrl+A/I` select all/invert ·
 `Ctrl+N` new folder · `Ctrl+T/W` new/close tab · `Ctrl+F` search ·
-`Ctrl+L` location · `Ctrl+H` hidden · `Ctrl+=/-/0` zoom · `F5` refresh
+`Ctrl+L` location · `Ctrl+H` hidden · `F5` refresh
 
 ## License
 

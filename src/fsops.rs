@@ -1,0 +1,267 @@
+//! Filesystem operations for OU File Manager, kept free of UI code so they
+//! can be unit-tested.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl Entry {
+    pub fn from_path(path: PathBuf) -> Self {
+        let meta = fs::symlink_metadata(&path).ok();
+        let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        Self {
+            path,
+            name,
+            is_dir,
+            is_symlink,
+            size,
+            modified,
+        }
+    }
+}
+
+/// Read a directory, hiding dotfiles unless `show_hidden`, directories first.
+pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        entries.push(Entry::from_path(item.path()));
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+pub fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Copy a file or a whole directory tree.
+pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for item in fs::read_dir(src)? {
+            let item = item?;
+            copy_recursive(&item.path(), &dst.join(item.file_name()))?;
+        }
+    } else if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        let _ = fs::remove_file(dst);
+        std::os::unix::fs::symlink(target, dst)?;
+    } else {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Pick a destination name that does not exist yet: `name (copy).ext`.
+pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let ext = path.extension().map(|s| format!(".{}", s.to_string_lossy())).unwrap_or_default();
+    for i in 1..10_000 {
+        let candidate = dir.join(format!("{stem} ({i}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} (copy){ext}"))
+}
+
+/// Paste copied/cut paths into `target_dir`.
+pub fn paste(paths: &[PathBuf], target_dir: &Path, cut: bool) -> io::Result<Vec<PathBuf>> {
+    let mut done = Vec::new();
+    for src in paths {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed".to_string());
+        let dst = unique_dest(target_dir, &name);
+        if cut {
+            match fs::rename(src, &dst) {
+                Ok(()) => {}
+                Err(_) => {
+                    copy_recursive(src, &dst)?;
+                    let _ = remove_any(src);
+                }
+            }
+        } else {
+            copy_recursive(src, &dst)?;
+        }
+        done.push(dst);
+    }
+    Ok(done)
+}
+
+pub fn remove_any(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    trash::delete(path).map_err(|e| format!("cannot move {} to trash: {e}", path.display()))
+}
+
+/// Sidebar places: (label, path), only existing directories.
+pub fn places() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home {
+        out.push(("Home".to_string(), home.clone()));
+        for (label, name) in [
+            ("Desktop", "Desktop"),
+            ("Documents", "Documents"),
+            ("Downloads", "Downloads"),
+            ("Pictures", "Pictures"),
+            ("Music", "Music"),
+            ("Videos", "Videos"),
+        ] {
+            let p = home.join(name);
+            if p.is_dir() {
+                out.push((label.to_string(), p));
+            }
+        }
+    }
+    for (label, p) in [("Root", PathBuf::from("/")), ("Temp", PathBuf::from("/tmp"))] {
+        if p.is_dir() {
+            out.push((label.to_string(), p));
+        }
+    }
+    out
+}
+
+pub fn open_with_system(path: &Path) -> io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ou-fm-test-{}-{}-{}", std::process::id(), tag, n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(999), "999 B");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn reads_and_sorts_dirs_first() {
+        let dir = tmpdir("read");
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        fs::create_dir(dir.join("zdir")).unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join(".hidden"), "h").unwrap();
+        let entries = read_dir(&dir, false).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["zdir", "a.txt", "b.txt"]);
+        let with_hidden = read_dir(&dir, true).unwrap();
+        assert!(with_hidden.iter().any(|e| e.name == ".hidden"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_trees_and_avoids_overwrite() {
+        let src = tmpdir("src");
+        let dst = tmpdir("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/file.txt"), "hello").unwrap();
+        let target = unique_dest(&dst, "src");
+        copy_recursive(&src, &target).unwrap();
+        assert_eq!(fs::read_to_string(target.join("sub/file.txt")).unwrap(), "hello");
+        // second copy gets a different name
+        let target2 = unique_dest(&dst, "src");
+        assert_ne!(target, target2);
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn paste_cut_moves_and_copy_duplicates() {
+        let src = tmpdir("psrc");
+        let dst = tmpdir("pdst");
+        let f = src.join("note.txt");
+        fs::write(&f, "x").unwrap();
+        paste(std::slice::from_ref(&f), &dst, false).unwrap();
+        assert!(f.exists());
+        assert!(dst.join("note.txt").exists());
+        paste(std::slice::from_ref(&f), &dst, true).unwrap();
+        assert!(!f.exists());
+        assert!(dst.join("note (1).txt").exists());
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn unique_names() {
+        let dir = tmpdir("unique");
+        fs::write(dir.join("a.txt"), "").unwrap();
+        assert_eq!(unique_dest(&dir, "a.txt"), dir.join("a (1).txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

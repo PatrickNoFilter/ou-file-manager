@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OU File Manager
+GenericName=File Manager
+Comment=OU Linux file manager (Rust)
+Exec=ou-file-manager
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileManager;
+Keywords=files;folder;manager;
+StartupNotify=true

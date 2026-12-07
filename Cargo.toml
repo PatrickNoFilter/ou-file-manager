@@ -1,0 +1,21 @@
+[package]
+name = "ou-file-manager"
+description = "OU File Manager - a Rust file manager for OU Linux"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+authors = ["OU Linux"]
+
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+ou-theme = { path = "ou-theme" }
+trash = "3"
+
+[[bin]]
+name = "ou-file-manager"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+strip = true

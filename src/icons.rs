@@ -253,7 +253,8 @@ fn render_svg(data: &[u8], size: u32) -> Option<egui::ColorImage> {
         &mut pixmap.as_mut(),
     );
     let mut pixels = Vec::with_capacity((size * size) as usize);
-    for chunk in pixmap.data().chunks_exact(4) {
+    let (chunks, _) = pixmap.data().as_chunks::<4>();
+    for chunk in chunks {
         pixels.push(egui::Color32::from_rgba_premultiplied(
             chunk[0], chunk[1], chunk[2], chunk[3],
         ));

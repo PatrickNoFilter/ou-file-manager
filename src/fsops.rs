@@ -53,6 +53,52 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Recursively search `root` for names containing `query` (case-insensitive).
+///
+/// Hidden files are skipped unless `show_hidden`; the walk is bounded so a
+/// search in a huge tree cannot freeze the UI (at most `limit` results and
+/// 50 000 visited entries).
+pub fn search_recursive(root: &Path, query: &str, show_hidden: bool, limit: usize) -> Vec<Entry> {
+    let query = query.to_lowercase();
+    let mut out = Vec::new();
+    if query.is_empty() || limit == 0 {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                sort_entries(&mut out);
+                return out;
+            }
+            let name = item.file_name().to_string_lossy().to_string();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(item.path()) else {
+                continue;
+            };
+            if name.to_lowercase().contains(&query) {
+                out.push(Entry::from_path(item.path()));
+                if out.len() >= limit {
+                    sort_entries(&mut out);
+                    return out;
+                }
+            }
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(item.path());
+            }
+        }
+    }
+    sort_entries(&mut out);
+    out
+}
+
 pub fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
         b.is_dir
@@ -255,6 +301,24 @@ mod tests {
         assert!(dst.join("note (1).txt").exists());
         fs::remove_dir_all(&src).unwrap();
         fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn recursive_search_finds_nested() {
+        let dir = tmpdir("search");
+        fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        fs::write(dir.join("notes.txt"), "").unwrap();
+        fs::write(dir.join("sub/report.txt"), "").unwrap();
+        fs::write(dir.join("sub/deep/notes.md"), "").unwrap();
+        fs::write(dir.join(".hidden-notes"), "").unwrap();
+        let hits = search_recursive(&dir, "notes", false, 100);
+        let names: Vec<_> = hits.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"notes.txt"), "{names:?}");
+        assert!(names.contains(&"notes.md"), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with(".hidden")), "{names:?}");
+        let limited = search_recursive(&dir, "notes", true, 1);
+        assert_eq!(limited.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

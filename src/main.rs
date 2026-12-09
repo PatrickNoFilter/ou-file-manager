@@ -403,6 +403,9 @@ struct Tab {
     history: Vec<PathBuf>,
     hist_idx: usize,
     search: String,
+    recursive_search: bool,
+    search_results: Vec<Entry>,
+    search_key: String,
     path_text: String,
     editing_path: bool,
     focus_search: bool,
@@ -419,6 +422,9 @@ impl Tab {
             history: vec![path],
             hist_idx: 0,
             search: String::new(),
+            recursive_search: false,
+            search_results: Vec::new(),
+            search_key: String::new(),
             path_text: String::new(),
             editing_path: false,
             focus_search: false,
@@ -431,6 +437,8 @@ impl Tab {
     fn load(&mut self, show_hidden: bool, sort: SortKey, asc: bool) {
         self.entries = fsops::read_dir(&self.cwd, show_hidden).unwrap_or_default();
         self.sort_entries(sort, asc);
+        self.search_results.clear();
+        self.search_key.clear();
         self.path_text = self.cwd.display().to_string();
         self.selected.retain(|p| self.entries.iter().any(|e| &e.path == p));
     }
@@ -453,12 +461,32 @@ impl Tab {
     }
 
     fn visible(&self) -> Vec<Entry> {
+        if !self.search.is_empty() && self.recursive_search {
+            return self.search_results.clone();
+        }
         let query = self.search.to_lowercase();
         self.entries
             .iter()
             .filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query))
             .cloned()
             .collect()
+    }
+
+    /// Recompute the recursive search results when the query or the
+    /// directory changed (bounded walk, see fsops::search_recursive).
+    fn ensure_search(&mut self, show_hidden: bool) {
+        if self.search.is_empty() || !self.recursive_search {
+            self.search_results.clear();
+            self.search_key.clear();
+            return;
+        }
+        let key = format!("{}|{}", self.search, show_hidden);
+        if key == self.search_key {
+            return;
+        }
+        self.search_results =
+            fsops::search_recursive(&self.cwd, &self.search, show_hidden, 2000);
+        self.search_key = key;
     }
 
     fn navigate(&mut self, path: PathBuf, show_hidden: bool, sort: SortKey, asc: bool) {
@@ -1174,6 +1202,14 @@ impl FileManager {
                 search.request_focus();
                 tab.focus_search = false;
             }
+            if ui
+                .checkbox(&mut tab.recursive_search, "Subfolders")
+                .on_hover_text("Search inside subfolders")
+                .changed()
+            {
+                tab.search_results.clear();
+                tab.search_key.clear();
+            }
             ui.separator();
             if ui.selectable_label(self.view == ViewMode::Icons, "▦").on_hover_text("Icons").clicked() {
                 actions.push(Action::SetView(ViewMode::Icons));
@@ -1222,7 +1258,7 @@ impl FileManager {
     fn refresh_devices(&mut self) {
         let stale = self
             .devices_at
-            .map_or(true, |t| t.elapsed().as_secs() >= 5);
+            .is_none_or(|t| t.elapsed().as_secs() >= 5);
         if stale {
             self.devices = list_devices();
             self.devices_at = Some(Instant::now());
@@ -1307,7 +1343,7 @@ impl FileManager {
             ui.label(RichText::new("Devices").strong().color(palette.leaf));
             ui.add_space(2.0);
             for dev in &devices {
-                let selected = dev.mountpoint.as_ref().map_or(false, |mp| current == *mp);
+                let selected = dev.mountpoint.as_ref().is_some_and(|mp| current == *mp);
                 let tex = self.icons.texture(ui.ctx(), "drive-harddisk", 22);
                 ui.horizontal(|ui| {
                     side_icon(
@@ -1641,6 +1677,8 @@ impl FileManager {
         });
         ui.separator();
 
+        let hidden = self.show_hidden;
+        self.tab_mut().ensure_search(hidden);
         let entries = self.tab().visible();
         let view = self.view;
         egui::ScrollArea::both()
@@ -1800,7 +1838,7 @@ impl FileManager {
                                 if !meta.is_dir() {
                                     ui.label(format!("Size: {}", human_size(meta.len())));
                                 }
-                                if let Some(t) = meta.modified().ok() {
+                                if let Ok(t) = meta.modified() {
                                     ui.label(format!("Modified: {}", format_time(t)));
                                 }
                                 use std::os::unix::fs::MetadataExt;

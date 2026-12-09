@@ -606,7 +606,7 @@ enum Dialog {
     Rename { target: PathBuf, name: String },
     NewFolder { name: String },
     Delete { targets: Vec<PathBuf> },
-    Properties { info: Box<FileInfo> },
+    Properties { path: PathBuf, info: Option<Box<FileInfo>> },
 }
 
 enum PendingDialog {
@@ -664,6 +664,7 @@ struct FileManager {
     watch_rx: std::sync::mpsc::Receiver<WatchMsg>,
     devices_rx: Option<std::sync::mpsc::Receiver<Vec<Device>>>,
     devices_started: Option<Instant>,
+    props_rx: Option<std::sync::mpsc::Receiver<FileInfo>>,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -699,6 +700,7 @@ impl FileManager {
             watch_rx,
             devices_rx: None,
             devices_started: None,
+            props_rx: None,
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -889,9 +891,14 @@ impl FileManager {
             Action::SelectAll => self.tab_mut().select_all(),
             Action::InvertSelection => self.tab_mut().invert_selection(),
             Action::Properties(p) => {
-                self.dialog = Some(Dialog::Properties {
-                    info: Box::new(fsops::info(&p)),
-                })
+                // metadata can hang on a stalled mount: compute it off the UI thread
+                let (tx, rx) = std::sync::mpsc::channel();
+                let path = p.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(fsops::info(&path));
+                });
+                self.props_rx = Some(rx);
+                self.dialog = Some(Dialog::Properties { path: p, info: None });
             }
             Action::BookmarkCurrent => {
                 let cwd = self.tab().cwd.clone();
@@ -1932,12 +1939,22 @@ impl FileManager {
                         });
                     });
             }
-            Dialog::Properties { info } => {
+            Dialog::Properties { path, info } => {
                 egui::Window::new("Properties")
                     .collapsible(false)
                     .resizable(false)
                     .default_width(520.0)
                     .show(ctx, |ui| {
+                        let Some(info) = info else {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("Computing {}", path.display()));
+                            });
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                            return;
+                        };
                         ui.horizontal(|ui| {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
@@ -2048,6 +2065,14 @@ impl eframe::App for FileManager {
         self.was_focused = focused;
         self.poll_watch();
         self.watch_dir();
+        if let Some(rx) = &self.props_rx {
+            if let Ok(info) = rx.try_recv() {
+                if let Some(Dialog::Properties { info: slot, .. }) = &mut self.dialog {
+                    *slot = Some(Box::new(info));
+                }
+                self.props_rx = None;
+            }
+        }
 
         let mut actions: Vec<Action> = Vec::new();
         let mut clear_pending = false;

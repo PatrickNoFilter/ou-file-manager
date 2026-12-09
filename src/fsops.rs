@@ -69,6 +69,8 @@ pub struct FileInfo {
 /// Recursive (folder, bytes, hit-the-limit) stats, bounded so a huge tree
 /// cannot freeze the Properties dialog.
 fn dir_stats(root: &Path) -> (usize, u64, bool) {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = fs::symlink_metadata(root).map(|m| m.dev()).unwrap_or(0);
     let mut count = 0usize;
     let mut size = 0u64;
     let mut seen = 0usize;
@@ -79,17 +81,27 @@ fn dir_stats(root: &Path) -> (usize, u64, bool) {
             continue;
         };
         for item in entries.flatten() {
+            let path = item.path();
+            // never descend into kernel pseudo filesystems ( /proc/kcore is 128 TB!)
+            if matches!(path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run")) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // stay on the folder's own filesystem: mounted disks and pseudo
+            // filesystems are not part of its capacity
+            if meta.dev() != root_dev {
+                continue;
+            }
             seen += 1;
             if seen > 50_000 {
                 truncated = true;
                 break;
             }
-            let Ok(meta) = fs::symlink_metadata(item.path()) else {
-                continue;
-            };
             count += 1;
             if meta.is_dir() {
-                stack.push(item.path());
+                stack.push(path);
             } else {
                 size += meta.len();
             }

@@ -1692,6 +1692,7 @@ impl FileManager {
         let hidden = self.show_hidden;
         self.tab_mut().ensure_search(hidden);
         let entries = self.tab().visible();
+        let cwd = self.tab().cwd.clone();
         let view = self.view;
         egui::ScrollArea::both()
             .auto_shrink([false; 2])
@@ -1726,6 +1727,10 @@ impl FileManager {
                 }
                 let empty = ui.allocate_response(Vec2::new(ui.available_width(), 90.0), Sense::click());
                 empty.context_menu(|ui| {
+                    if ui.button("Properties").clicked() {
+                        actions.push(Action::Properties(cwd.clone()));
+                        ui.close();
+                    }
                     if ui.button("New Folder").clicked() {
                         actions.push(Action::NewFolder);
                         ui.close();
@@ -1878,6 +1883,19 @@ impl FileManager {
                                 );
                                 if let Some(items) = info.items {
                                     row(ui, "Contains", format!("{items} items"));
+                                }
+                                if let Some(total) = info.total_size {
+                                    let suffix = if info.truncated { " (at least)" } else { "" };
+                                    row(
+                                        ui,
+                                        "Capacity",
+                                        format!(
+                                            "{}{} · {} entries",
+                                            human_size(total),
+                                            suffix,
+                                            info.total_items.unwrap_or(0)
+                                        ),
+                                    );
                                 }
                                 if let Some(t) = info.modified {
                                     row(ui, "Modified", format_time(t));

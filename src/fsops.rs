@@ -61,6 +61,44 @@ pub struct FileInfo {
     pub dev: u64,
     pub target: Option<PathBuf>,
     pub items: Option<usize>,
+    pub total_items: Option<usize>,
+    pub total_size: Option<u64>,
+    pub truncated: bool,
+}
+
+/// Recursive (folder, bytes, hit-the-limit) stats, bounded so a huge tree
+/// cannot freeze the Properties dialog.
+fn dir_stats(root: &Path) -> (usize, u64, bool) {
+    let mut count = 0usize;
+    let mut size = 0u64;
+    let mut seen = 0usize;
+    let mut truncated = false;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                truncated = true;
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(item.path()) else {
+                continue;
+            };
+            count += 1;
+            if meta.is_dir() {
+                stack.push(item.path());
+            } else {
+                size += meta.len();
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    (count, size, truncated)
 }
 
 fn user_name(uid: u32) -> String {
@@ -152,6 +190,17 @@ pub fn info(path: &Path) -> FileInfo {
         .unwrap_or_default();
     let uid = meta.as_ref().map(|m| m.uid()).unwrap_or(0);
     let gid = meta.as_ref().map(|m| m.gid()).unwrap_or(0);
+    let (direct, total_items, total_size, truncated) = if is_dir {
+        let (count, size, cut) = dir_stats(path);
+        (
+            fs::read_dir(path).ok().map(|rd| rd.count()),
+            Some(count),
+            Some(size),
+            cut,
+        )
+    } else {
+        (None, None, None, false)
+    };
     FileInfo {
         path: path.to_path_buf(),
         name,
@@ -172,11 +221,10 @@ pub fn info(path: &Path) -> FileInfo {
         nlink: meta.as_ref().map(|m| m.nlink()).unwrap_or(0),
         dev: meta.as_ref().map(|m| m.dev()).unwrap_or(0),
         target: if is_symlink { fs::read_link(path).ok() } else { None },
-        items: if is_dir {
-            fs::read_dir(path).ok().map(|rd| rd.count())
-        } else {
-            None
-        },
+        items: direct,
+        total_items,
+        total_size,
+        truncated,
     }
 }
 
@@ -529,6 +577,8 @@ mod tests {
         assert!(di.is_dir);
         assert_eq!(di.kind, "Folder");
         assert_eq!(di.items, Some(1));
+        assert_eq!(di.total_items, Some(1));
+        assert_eq!(di.total_size, Some(5));
         fs::remove_dir_all(&dir).unwrap();
     }
 

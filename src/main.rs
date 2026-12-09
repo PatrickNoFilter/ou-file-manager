@@ -117,6 +117,15 @@ fn save_bookmarks(bookmarks: &[PathBuf]) {
 }
 
 /// One entry of the Thunar-style "Devices" section.
+enum WatchMsg {
+    Stale,
+    Fresh {
+        cwd: PathBuf,
+        entries: Vec<Entry>,
+        stamp: Option<SystemTime>,
+    },
+}
+
 #[derive(Clone)]
 struct Device {
     path: String,
@@ -650,6 +659,11 @@ struct FileManager {
     bookmarks: Vec<PathBuf>,
     icons: IconTheme,
     last_watch: Instant,
+    watch_busy: bool,
+    watch_tx: std::sync::mpsc::Sender<WatchMsg>,
+    watch_rx: std::sync::mpsc::Receiver<WatchMsg>,
+    devices_rx: Option<std::sync::mpsc::Receiver<Vec<Device>>>,
+    devices_started: Option<Instant>,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -659,6 +673,7 @@ impl FileManager {
     fn new(cc: &eframe::CreationContext) -> Self {
         let palette = Palette::detect();
         palette.apply(&cc.egui_ctx);
+        let (watch_tx, watch_rx) = std::sync::mpsc::channel();
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = Vec2::new(6.0, 5.0);
         style.spacing.button_padding = Vec2::new(6.0, 3.0);
@@ -679,6 +694,11 @@ impl FileManager {
             bookmarks: load_bookmarks(),
             icons: IconTheme::detect(),
             last_watch: Instant::now(),
+            watch_busy: false,
+            watch_tx,
+            watch_rx,
+            devices_rx: None,
+            devices_started: None,
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -695,15 +715,49 @@ impl FileManager {
 
     /// Reload when the directory changed on disk (files copied in by
     /// another app, the USB being written, …).
+    /// Reload when the directory changed on disk. The stat and the read run
+    /// on a worker thread: a stalled USB must never freeze the UI.
     fn watch_dir(&mut self) {
-        if self.last_watch.elapsed().as_millis() < 900 {
+        if self.watch_busy || self.last_watch.elapsed().as_millis() < 900 {
             return;
         }
         self.last_watch = Instant::now();
-        let stamp = std::fs::metadata(&self.tab().cwd).ok()
-            .and_then(|m| m.modified().ok());
-        if stamp != self.tab().dir_stamp {
-            self.reload();
+        self.watch_busy = true;
+        let cwd = self.tab().cwd.clone();
+        let known = self.tab().dir_stamp;
+        let hidden = self.show_hidden;
+        let tx = self.watch_tx.clone();
+        std::thread::spawn(move || {
+            let stamp = std::fs::metadata(&cwd).ok().and_then(|m| m.modified().ok());
+            if stamp == known {
+                let _ = tx.send(WatchMsg::Stale);
+                return;
+            }
+            let entries = fsops::read_dir(&cwd, hidden).unwrap_or_default();
+            let _ = tx.send(WatchMsg::Fresh { cwd, entries, stamp });
+        });
+    }
+
+    fn poll_watch(&mut self) {
+        while let Ok(msg) = self.watch_rx.try_recv() {
+            self.watch_busy = false;
+            if let WatchMsg::Fresh { cwd, entries, stamp } = msg {
+                if cwd != self.tab().cwd {
+                    continue;
+                }
+                let (sort, asc) = (self.sort, self.sort_asc);
+                let tab = self.tab_mut();
+                tab.entries = entries;
+                tab.sort_entries(sort, asc);
+                tab.dir_stamp = stamp;
+                tab.selected.retain(|p| tab.entries.iter().any(|e| &e.path == p));
+                tab.search_results.clear();
+                tab.search_key.clear();
+            }
+        }
+        // a worker stuck on a dead mount must not disable refreshing forever
+        if self.watch_busy && self.last_watch.elapsed().as_secs() > 15 {
+            self.watch_busy = false;
         }
     }
 
@@ -1281,12 +1335,34 @@ impl FileManager {
     }
 
     fn refresh_devices(&mut self) {
-        let stale = self
-            .devices_at
-            .is_none_or(|t| t.elapsed().as_secs() >= 5);
+        if let Some(rx) = &self.devices_rx {
+            match rx.try_recv() {
+                Ok(devices) => {
+                    self.devices = devices;
+                    self.devices_at = Some(Instant::now());
+                    self.devices_rx = None;
+                    self.devices_started = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.devices_rx = None;
+                    self.devices_started = None;
+                }
+            }
+            if self.devices_started.is_some_and(|t| t.elapsed().as_secs() > 15) {
+                self.devices_rx = None;
+                self.devices_started = None;
+            }
+            return;
+        }
+        let stale = self.devices_at.is_none_or(|t| t.elapsed().as_secs() >= 5);
         if stale {
-            self.devices = list_devices();
-            self.devices_at = Some(Instant::now());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(list_devices());
+            });
+            self.devices_rx = Some(rx);
+            self.devices_started = Some(Instant::now());
         }
     }
 
@@ -1970,6 +2046,7 @@ impl eframe::App for FileManager {
             self.icons.reload(&icons::detect_icon_theme_name());
         }
         self.was_focused = focused;
+        self.poll_watch();
         self.watch_dir();
 
         let mut actions: Vec<Action> = Vec::new();

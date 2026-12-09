@@ -406,6 +406,7 @@ struct Tab {
     recursive_search: bool,
     search_results: Vec<Entry>,
     search_key: String,
+    dir_stamp: Option<SystemTime>,
     path_text: String,
     editing_path: bool,
     focus_search: bool,
@@ -425,6 +426,7 @@ impl Tab {
             recursive_search: false,
             search_results: Vec::new(),
             search_key: String::new(),
+            dir_stamp: None,
             path_text: String::new(),
             editing_path: false,
             focus_search: false,
@@ -439,6 +441,9 @@ impl Tab {
         self.sort_entries(sort, asc);
         self.search_results.clear();
         self.search_key.clear();
+        self.dir_stamp = std::fs::metadata(&self.cwd)
+            .ok()
+            .and_then(|m| m.modified().ok());
         self.path_text = self.cwd.display().to_string();
         self.selected.retain(|p| self.entries.iter().any(|e| &e.path == p));
     }
@@ -644,6 +649,7 @@ struct FileManager {
     error: Option<String>,
     bookmarks: Vec<PathBuf>,
     icons: IconTheme,
+    last_watch: Instant,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -672,6 +678,7 @@ impl FileManager {
             error: None,
             bookmarks: load_bookmarks(),
             icons: IconTheme::detect(),
+            last_watch: Instant::now(),
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -684,6 +691,20 @@ impl FileManager {
 
     fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    /// Reload when the directory changed on disk (files copied in by
+    /// another app, the USB being written, …).
+    fn watch_dir(&mut self) {
+        if self.last_watch.elapsed().as_millis() < 900 {
+            return;
+        }
+        self.last_watch = Instant::now();
+        let stamp = std::fs::metadata(&self.tab().cwd).ok()
+            .and_then(|m| m.modified().ok());
+        if stamp != self.tab().dir_stamp {
+            self.reload();
+        }
     }
 
     fn reload(&mut self) {
@@ -1949,6 +1970,7 @@ impl eframe::App for FileManager {
             self.icons.reload(&icons::detect_icon_theme_name());
         }
         self.was_focused = focused;
+        self.watch_dir();
 
         let mut actions: Vec<Action> = Vec::new();
         let mut clear_pending = false;

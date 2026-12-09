@@ -2,7 +2,9 @@
 //! can be unit-tested.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -36,6 +38,177 @@ impl Entry {
             modified,
         }
     }
+}
+
+/// Shared progress counters for a background copy/move.
+#[derive(Clone, Default)]
+pub struct CopyProgress {
+    pub bytes: Arc<AtomicU64>,
+    pub total_bytes: Arc<AtomicU64>,
+    pub files: Arc<AtomicU64>,
+    pub total_files: Arc<AtomicU64>,
+    pub current: Arc<Mutex<String>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl CopyProgress {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn set_current(&self, name: &str) {
+        if let Ok(mut current) = self.current.lock() {
+            current.clear();
+            current.push_str(name);
+        }
+    }
+
+    pub fn current_name(&self) -> String {
+        self.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    pub fn fraction(&self) -> f32 {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        if total == 0 {
+            0.0
+        } else {
+            (self.bytes.load(Ordering::Relaxed) as f32 / total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+fn measure_walk(path: &Path, progress: &CopyProgress) {
+    if progress.cancelled() {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    progress.total_files.fetch_add(1, Ordering::Relaxed);
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for item in entries.flatten() {
+                measure_walk(&item.path(), progress);
+            }
+        }
+    } else if !meta.file_type().is_symlink() {
+        progress.total_bytes.fetch_add(meta.len(), Ordering::Relaxed);
+    }
+}
+
+/// Fill the total counters before a copy starts.
+pub fn measure_paths(paths: &[PathBuf], progress: &CopyProgress) {
+    for path in paths {
+        measure_walk(path, progress);
+    }
+}
+
+fn copy_file_progress(src: &Path, dst: &Path, progress: &CopyProgress) -> io::Result<()> {
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create(dst)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if progress.cancelled() {
+            return Err(cancelled_error());
+        }
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        progress.add_bytes(n as u64);
+    }
+    output.flush()?;
+    let perms = input.metadata()?.permissions();
+    fs::set_permissions(dst, perms)?;
+    Ok(())
+}
+
+fn copy_recursive_progress(src: &Path, dst: &Path, progress: &CopyProgress) -> io::Result<()> {
+    if progress.cancelled() {
+        return Err(cancelled_error());
+    }
+    let meta = fs::symlink_metadata(src)?;
+    let kind = meta.file_type();
+    if kind.is_dir() {
+        fs::create_dir_all(dst)?;
+        for item in fs::read_dir(src)? {
+            let item = item?;
+            copy_recursive_progress(&item.path(), &dst.join(item.file_name()), progress)?;
+        }
+        let _ = fs::set_permissions(dst, meta.permissions());
+    } else if kind.is_symlink() {
+        let target = fs::read_link(src)?;
+        let _ = fs::remove_file(dst);
+        std::os::unix::fs::symlink(target, dst)?;
+        progress.files.fetch_add(1, Ordering::Relaxed);
+    } else if kind.is_file() {
+        progress.set_current(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        copy_file_progress(src, dst, progress)?;
+        progress.files.fetch_add(1, Ordering::Relaxed);
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot copy special file {}", src.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// `paste` with progress reporting and cancellation.
+pub fn paste_with_progress(
+    paths: &[PathBuf],
+    target_dir: &Path,
+    cut: bool,
+    progress: &CopyProgress,
+) -> io::Result<Vec<PathBuf>> {
+    let mut done = Vec::new();
+    let target_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+    for src in paths {
+        if progress.cancelled() {
+            return Err(cancelled_error());
+        }
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed".to_string());
+        let dst = unique_dest(target_dir, &name);
+        if let Ok(src_canon) = fs::canonicalize(src) {
+            if src_canon.is_dir()
+                && target_canon != src_canon
+                && target_canon.starts_with(&src_canon)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("cannot copy {} into itself", src.display()),
+                ));
+            }
+        }
+        let result = if cut {
+            match fs::rename(src, &dst) {
+                Ok(()) => Ok(()),
+                Err(_) => copy_recursive_progress(src, &dst, progress).and_then(|()| remove_any(src)),
+            }
+        } else {
+            copy_recursive_progress(src, &dst, progress)
+        };
+        match result {
+            Ok(()) => done.push(dst),
+            Err(err) => {
+                let _ = remove_any(&dst);
+                return Err(err);
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// Everything the Properties dialog shows about one path.
@@ -373,51 +546,6 @@ pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem} (copy){ext}"))
 }
 
-/// Paste copied/cut paths into `target_dir`.
-pub fn paste(paths: &[PathBuf], target_dir: &Path, cut: bool) -> io::Result<Vec<PathBuf>> {
-    let mut done = Vec::new();
-    let target_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-    for src in paths {
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unnamed".to_string());
-        let dst = unique_dest(target_dir, &name);
-
-        // Refuse to copy a directory into itself (or a subdirectory): the
-        // walk would otherwise recurse into the destination forever.
-        if let Ok(src_canon) = fs::canonicalize(src) {
-            if src_canon.is_dir()
-                && target_canon != src_canon
-                && target_canon.starts_with(&src_canon)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("cannot copy {} into itself", src.display()),
-                ));
-            }
-        }
-
-        let result = if cut {
-            match fs::rename(src, &dst) {
-                Ok(()) => Ok(()),
-                Err(_) => copy_recursive(src, &dst).and_then(|()| remove_any(src)),
-            }
-        } else {
-            copy_recursive(src, &dst)
-        };
-        match result {
-            Ok(()) => done.push(dst),
-            Err(err) => {
-                // never leave a half-copied tree behind
-                let _ = remove_any(&dst);
-                return Err(err);
-            }
-        }
-    }
-    Ok(done)
-}
-
 pub fn remove_any(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
@@ -527,10 +655,10 @@ mod tests {
         let dst = tmpdir("pdst");
         let f = src.join("note.txt");
         fs::write(&f, "x").unwrap();
-        paste(std::slice::from_ref(&f), &dst, false).unwrap();
+        paste_with_progress(std::slice::from_ref(&f), &dst, false, &CopyProgress::default()).unwrap();
         assert!(f.exists());
         assert!(dst.join("note.txt").exists());
-        paste(std::slice::from_ref(&f), &dst, true).unwrap();
+        paste_with_progress(std::slice::from_ref(&f), &dst, true, &CopyProgress::default()).unwrap();
         assert!(!f.exists());
         assert!(dst.join("note (1).txt").exists());
         fs::remove_dir_all(&src).unwrap();
@@ -542,7 +670,7 @@ mod tests {
         let src = tmpdir("selfcopy");
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("a.txt"), "x").unwrap();
-        let result = paste(std::slice::from_ref(&src), &src.join("sub"), false);
+        let result = paste_with_progress(std::slice::from_ref(&src), &src.join("sub"), false, &CopyProgress::default());
         assert!(result.is_err());
         assert!(!src.join("sub").join(src.file_name().unwrap()).exists());
         fs::remove_dir_all(&src).unwrap();

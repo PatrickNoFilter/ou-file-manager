@@ -602,6 +602,14 @@ struct Clipboard {
     cut: bool,
 }
 
+struct CopyJob {
+    label: &'static str,
+    progress: fsops::CopyProgress,
+    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    clipboard: Option<Clipboard>,
+    cut: bool,
+}
+
 enum Dialog {
     Rename { target: PathBuf, name: String },
     NewFolder { name: String },
@@ -665,6 +673,7 @@ struct FileManager {
     devices_rx: Option<std::sync::mpsc::Receiver<Vec<Device>>>,
     devices_started: Option<Instant>,
     props_rx: Option<std::sync::mpsc::Receiver<FileInfo>>,
+    job: Option<CopyJob>,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -701,6 +710,7 @@ impl FileManager {
             devices_rx: None,
             devices_started: None,
             props_rx: None,
+            job: None,
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -842,20 +852,31 @@ impl FileManager {
                 }
             }
             Action::Paste => {
+                if self.job.is_some() {
+                    self.error = Some("a file operation is already running".to_string());
+                    return;
+                }
                 if let Some(cb) = self.clipboard.take() {
-                    let cwd = self.tab().cwd.clone();
-                    match fsops::paste(&cb.paths, &cwd, cb.cut) {
-                        Ok(_) => {
-                            self.reload();
-                            if !cb.cut {
-                                self.clipboard = Some(cb);
-                            }
-                        }
-                        Err(e) => {
-                            self.error = Some(format!("paste failed: {e}"));
-                            self.clipboard = Some(cb);
-                        }
-                    }
+                    let target = self.tab().cwd.clone();
+                    let paths = cb.paths.clone();
+                    let cut = cb.cut;
+                    let progress = fsops::CopyProgress::default();
+                    let worker = progress.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        fsops::measure_paths(&paths, &worker);
+                        let result = fsops::paste_with_progress(&paths, &target, cut, &worker)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(result);
+                    });
+                    self.job = Some(CopyJob {
+                        label: if cut { "Moving" } else { "Copying" },
+                        progress,
+                        rx,
+                        clipboard: Some(cb),
+                        cut,
+                    });
                 }
             }
             Action::NewFolder => {
@@ -1857,6 +1878,23 @@ impl FileManager {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if let Some(job) = &self.job {
+                use std::sync::atomic::Ordering;
+                let name = job.progress.current_name();
+                ui.label(format!("{} {}", job.label, name));
+                ui.add(
+                    egui::ProgressBar::new(job.progress.fraction())
+                        .show_percentage()
+                        .desired_width(240.0),
+                );
+                let done = job.progress.bytes.load(Ordering::Relaxed);
+                let total = job.progress.total_bytes.load(Ordering::Relaxed);
+                ui.label(format!("{} / {}", human_size(done), human_size(total)));
+                if ui.button("Cancel").clicked() {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
             if let Some(err) = &self.error {
                 ui.label(RichText::new(err).color(self.palette.error()));
             } else if let Some(p) = self.tab().primary() {
@@ -2065,6 +2103,24 @@ impl eframe::App for FileManager {
         self.was_focused = focused;
         self.poll_watch();
         self.watch_dir();
+        let job_result = self.job.as_ref().and_then(|job| job.rx.try_recv().ok());
+        if let Some(result) = job_result {
+            let job = self.job.take().unwrap();
+            match result {
+                Ok(()) => {
+                    if job.cut {
+                        self.clipboard = None;
+                    } else {
+                        self.clipboard = job.clipboard;
+                    }
+                    self.reload();
+                }
+                Err(err) => {
+                    self.clipboard = job.clipboard;
+                    self.error = Some(format!("paste failed: {err}"));
+                }
+            }
+        }
         if let Some(rx) = &self.props_rx {
             if let Ok(info) = rx.try_recv() {
                 if let Some(Dialog::Properties { info: slot, .. }) = &mut self.dialog {
@@ -2131,6 +2187,9 @@ impl eframe::App for FileManager {
 
         for action in actions {
             self.apply(action);
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 }

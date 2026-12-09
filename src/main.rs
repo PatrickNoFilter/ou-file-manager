@@ -19,7 +19,7 @@ use eframe::egui;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use fsops::{human_size, Entry};
+use fsops::{human_size, Entry, FileInfo};
 use icons::{entry_icon_name, place_icon_name, IconTheme};
 use ou_theme::Palette;
 
@@ -592,7 +592,7 @@ enum Dialog {
     Rename { target: PathBuf, name: String },
     NewFolder { name: String },
     Delete { targets: Vec<PathBuf> },
-    Properties { path: PathBuf },
+    Properties { info: Box<FileInfo> },
 }
 
 enum PendingDialog {
@@ -813,7 +813,11 @@ impl FileManager {
             }
             Action::SelectAll => self.tab_mut().select_all(),
             Action::InvertSelection => self.tab_mut().invert_selection(),
-            Action::Properties(p) => self.dialog = Some(Dialog::Properties { path: p }),
+            Action::Properties(p) => {
+                self.dialog = Some(Dialog::Properties {
+                    info: Box::new(fsops::info(&p)),
+                })
+            }
             Action::BookmarkCurrent => {
                 let cwd = self.tab().cwd.clone();
                 if !self.bookmarks.contains(&cwd) {
@@ -1818,42 +1822,83 @@ impl FileManager {
                         });
                     });
             }
-            Dialog::Properties { path } => {
+            Dialog::Properties { info } => {
                 egui::Window::new("Properties")
                     .collapsible(false)
                     .resizable(false)
+                    .default_width(520.0)
                     .show(ctx, |ui| {
-                        ui.label(RichText::new(path.display().to_string()).strong());
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                            self.draw_icon(
+                                ui.painter(),
+                                rect,
+                                info.is_dir,
+                                if info.is_dir { self.palette.leaf } else { self.palette.dim },
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&info.name).strong().size(16.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&info.location).small().weak(),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
                         ui.separator();
-                        match std::fs::symlink_metadata(path) {
-                            Ok(meta) => {
-                                let kind = if meta.is_dir() {
-                                    "Folder"
-                                } else if meta.file_type().is_symlink() {
-                                    "Symbolic link"
-                                } else {
-                                    "File"
-                                };
-                                ui.label(format!("Type: {kind}"));
-                                if !meta.is_dir() {
-                                    ui.label(format!("Size: {}", human_size(meta.len())));
+                        let row = |ui: &mut egui::Ui, label: &str, value: String| {
+                            ui.label(RichText::new(label).weak());
+                            ui.add(egui::Label::new(value).selectable(true).wrap());
+                            ui.end_row();
+                        };
+                        egui::Grid::new("properties-grid")
+                            .num_columns(2)
+                            .spacing([18.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                row(ui, "Path", info.path.display().to_string());
+                                row(ui, "Type", info.kind.clone());
+                                if !info.mime.is_empty() {
+                                    row(ui, "MIME type", info.mime.clone());
                                 }
-                                if let Ok(t) = meta.modified() {
-                                    ui.label(format!("Modified: {}", format_time(t)));
+                                row(
+                                    ui,
+                                    "Size",
+                                    format!("{} ({} bytes)", human_size(info.size), info.size),
+                                );
+                                if let Some(items) = info.items {
+                                    row(ui, "Contains", format!("{items} items"));
                                 }
-                                use std::os::unix::fs::MetadataExt;
-                                use std::os::unix::fs::PermissionsExt;
-                                ui.label(format!(
-                                    "Permissions: {} ({:04o})",
-                                    mode_string(meta.permissions().mode()),
-                                    meta.permissions().mode() & 0o7777
-                                ));
-                                ui.label(format!("Owner: uid {} gid {}", meta.uid(), meta.gid()));
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new(format!("cannot read: {e}")).color(self.palette.error()));
-                            }
-                        }
+                                if let Some(t) = info.modified {
+                                    row(ui, "Modified", format_time(t));
+                                }
+                                if let Some(t) = info.accessed {
+                                    row(ui, "Accessed", format_time(t));
+                                }
+                                if let Some(t) = info.created {
+                                    row(ui, "Created", format_time(t));
+                                }
+                                row(
+                                    ui,
+                                    "Permissions",
+                                    format!(
+                                        "{} ({:04o})",
+                                        mode_string(info.mode),
+                                        info.mode & 0o7777
+                                    ),
+                                );
+                                row(ui, "Owner", format!("{} ({})", info.owner, info.uid));
+                                row(ui, "Group", format!("{} ({})", info.group, info.gid));
+                                row(ui, "Inode", info.inode.to_string());
+                                row(ui, "Links", info.nlink.to_string());
+                                row(ui, "Device", info.dev.to_string());
+                                if let Some(target) = &info.target {
+                                    row(ui, "Target", target.display().to_string());
+                                }
+                            });
+                        ui.separator();
                         if ui.button("Close").clicked() {
                             keep = false;
                         }

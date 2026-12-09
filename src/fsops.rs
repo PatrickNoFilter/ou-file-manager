@@ -38,6 +38,148 @@ impl Entry {
     }
 }
 
+/// Everything the Properties dialog shows about one path.
+#[derive(Clone, Debug)]
+pub struct FileInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub location: String,
+    pub is_dir: bool,
+    pub kind: String,
+    pub mime: String,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub owner: String,
+    pub group: String,
+    pub inode: u64,
+    pub nlink: u64,
+    pub dev: u64,
+    pub target: Option<PathBuf>,
+    pub items: Option<usize>,
+}
+
+fn user_name(uid: u32) -> String {
+    if let Ok(text) = fs::read_to_string("/etc/passwd") {
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() > 2 && fields[2].parse::<u32>() == Ok(uid) {
+                return fields[0].to_string();
+            }
+        }
+    }
+    uid.to_string()
+}
+
+fn group_name(gid: u32) -> String {
+    if let Ok(text) = fs::read_to_string("/etc/group") {
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() > 2 && fields[2].parse::<u32>() == Ok(gid) {
+                return fields[0].to_string();
+            }
+        }
+    }
+    gid.to_string()
+}
+
+fn mime_type(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "inode/directory".to_string();
+    }
+    if let Ok(out) = std::process::Command::new("file")
+        .args(["--brief", "--mime-type", "--"])
+        .arg(path)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "deb" => "application/vnd.debian.binary-package",
+        "txt" | "md" | "log" => "text/plain",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "rs" => "text/x-rust",
+        "py" => "text/x-python",
+        "sh" => "application/x-shellscript",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// Gather all the metadata for the Properties dialog.
+pub fn info(path: &Path) -> FileInfo {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok();
+    let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    let kind = if is_dir {
+        "Folder"
+    } else if is_symlink {
+        "Symbolic link"
+    } else {
+        "File"
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let location = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let uid = meta.as_ref().map(|m| m.uid()).unwrap_or(0);
+    let gid = meta.as_ref().map(|m| m.gid()).unwrap_or(0);
+    FileInfo {
+        path: path.to_path_buf(),
+        name,
+        location,
+        is_dir,
+        kind: kind.to_string(),
+        mime: mime_type(path, is_dir),
+        size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        accessed: meta.as_ref().and_then(|m| m.accessed().ok()),
+        created: meta.as_ref().and_then(|m| m.created().ok()),
+        mode: meta.as_ref().map(|m| m.mode()).unwrap_or(0),
+        uid,
+        gid,
+        owner: user_name(uid),
+        group: group_name(gid),
+        inode: meta.as_ref().map(|m| m.ino()).unwrap_or(0),
+        nlink: meta.as_ref().map(|m| m.nlink()).unwrap_or(0),
+        dev: meta.as_ref().map(|m| m.dev()).unwrap_or(0),
+        target: if is_symlink { fs::read_link(path).ok() } else { None },
+        items: if is_dir {
+            fs::read_dir(path).ok().map(|rd| rd.count())
+        } else {
+            None
+        },
+    }
+}
+
 /// Read a directory, hiding dotfiles unless `show_hidden`, directories first.
 pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
@@ -301,6 +443,24 @@ mod tests {
         assert!(dst.join("note (1).txt").exists());
         fs::remove_dir_all(&src).unwrap();
         fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn file_info_has_metadata() {
+        let dir = tmpdir("info");
+        let file = dir.join("data.txt");
+        fs::write(&file, "hello").unwrap();
+        let fi = info(&file);
+        assert_eq!(fi.kind, "File");
+        assert_eq!(fi.size, 5);
+        assert!(fi.mode > 0);
+        assert!(!fi.owner.is_empty());
+        assert!(fi.mime.starts_with("text/plain"), "{}", fi.mime);
+        let di = info(&dir);
+        assert!(di.is_dir);
+        assert_eq!(di.kind, "Folder");
+        assert_eq!(di.items, Some(1));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

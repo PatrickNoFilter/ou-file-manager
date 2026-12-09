@@ -608,6 +608,20 @@ struct CopyJob {
     rx: std::sync::mpsc::Receiver<Result<(), String>>,
     clipboard: Option<Clipboard>,
     cut: bool,
+    last_sample: Instant,
+    last_bytes: u64,
+    rate: f64, // bytes per second, smoothed
+}
+
+fn format_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 enum Dialog {
@@ -876,6 +890,9 @@ impl FileManager {
                         rx,
                         clipboard: Some(cb),
                         cut,
+                        last_sample: Instant::now(),
+                        last_bytes: 0,
+                        rate: 0.0,
                     });
                 }
             }
@@ -1890,6 +1907,15 @@ impl FileManager {
                 let done = job.progress.bytes.load(Ordering::Relaxed);
                 let total = job.progress.total_bytes.load(Ordering::Relaxed);
                 ui.label(format!("{} / {}", human_size(done), human_size(total)));
+                if job.rate > 1024.0 {
+                    ui.label(format!("{}/s", human_size(job.rate as u64)));
+                    let remaining = total.saturating_sub(done) as f64;
+                    if remaining > 0.0 {
+                        ui.label(format!("~{} left", format_duration((remaining / job.rate) as u64)));
+                    }
+                } else {
+                    ui.label(RichText::new("estimating…").weak());
+                }
                 if ui.button("Cancel").clicked() {
                     job.progress.cancel.store(true, Ordering::Relaxed);
                 }
@@ -2103,6 +2129,24 @@ impl eframe::App for FileManager {
         self.was_focused = focused;
         self.poll_watch();
         self.watch_dir();
+        if let Some(job) = &mut self.job {
+            let now = Instant::now();
+            let dt = now.duration_since(job.last_sample).as_secs_f64();
+            if dt >= 0.5 {
+                let bytes = job
+                    .progress
+                    .bytes
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let instant = bytes.saturating_sub(job.last_bytes) as f64 / dt;
+                job.rate = if job.rate <= 0.0 {
+                    instant
+                } else {
+                    job.rate * 0.7 + instant * 0.3
+                };
+                job.last_sample = now;
+                job.last_bytes = bytes;
+            }
+        }
         let job_result = self.job.as_ref().and_then(|job| job.rx.try_recv().ok());
         if let Some(result) = job_result {
             let job = self.job.take().unwrap();

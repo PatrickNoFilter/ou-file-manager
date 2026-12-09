@@ -1867,7 +1867,13 @@ impl FileManager {
                         });
                     }
                 }
-                let empty = ui.allocate_response(Vec2::new(ui.available_width(), 90.0), Sense::click());
+                // fill the rest of the viewport so a right-click anywhere in
+                // the empty space opens the menu (not just a 90 px strip)
+                let remaining = ui.available_size();
+                let empty = ui.allocate_response(
+                    Vec2::new(remaining.x.max(1.0), remaining.y.max(90.0)),
+                    Sense::click(),
+                );
                 empty.context_menu(|ui| {
                     if ui.button("Properties").clicked() {
                         actions.push(Action::Properties(cwd.clone()));

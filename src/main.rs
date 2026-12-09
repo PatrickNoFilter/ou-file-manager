@@ -1496,7 +1496,11 @@ impl FileManager {
             actions.push(Action::Open(entry.path.clone()));
         }
         let path = entry.path.clone();
-        let is_dir = entry.is_dir;
+        let targets: Vec<PathBuf> = if self.tab().selected.contains(&entry.path) {
+            self.tab().selected_paths()
+        } else {
+            vec![entry.path.clone()]
+        };
         row.context_menu(|ui| {
             if ui.button("Open").clicked() {
                 actions.push(Action::Open(path.clone()));
@@ -1507,11 +1511,11 @@ impl FileManager {
                 ui.close();
             }
             if ui.button("Copy").clicked() {
-                actions.push(Action::Copy(vec![path.clone()], false));
+                actions.push(Action::Copy(targets.clone(), false));
                 ui.close();
             }
             if ui.button("Cut").clicked() {
-                actions.push(Action::Copy(vec![path.clone()], true));
+                actions.push(Action::Copy(targets.clone(), true));
                 ui.close();
             }
             if ui.button("Duplicate").clicked() {
@@ -1524,14 +1528,13 @@ impl FileManager {
             }
             ui.separator();
             if ui.button("Move to Trash").clicked() {
-                actions.push(Action::Trash(vec![path.clone()]));
+                actions.push(Action::Trash(targets.clone()));
                 ui.close();
             }
             if ui.button("Delete Permanently").clicked() {
-                actions.push(Action::DeleteForever(vec![path.clone()]));
+                actions.push(Action::DeleteForever(targets.clone()));
                 ui.close();
             }
-            let _ = is_dir;
         });
     }
 
@@ -1625,6 +1628,11 @@ impl FileManager {
             actions.push(Action::Open(entry.path.clone()));
         }
         let path = entry.path.clone();
+        let targets: Vec<PathBuf> = if self.tab().selected.contains(&entry.path) {
+            self.tab().selected_paths()
+        } else {
+            vec![entry.path.clone()]
+        };
         resp.1.context_menu(|ui| {
             if ui.button("Open").clicked() {
                 actions.push(Action::Open(path.clone()));
@@ -1635,15 +1643,15 @@ impl FileManager {
                 ui.close();
             }
             if ui.button("Copy").clicked() {
-                actions.push(Action::Copy(vec![path.clone()], false));
+                actions.push(Action::Copy(targets.clone(), false));
                 ui.close();
             }
             if ui.button("Cut").clicked() {
-                actions.push(Action::Copy(vec![path.clone()], true));
+                actions.push(Action::Copy(targets.clone(), true));
                 ui.close();
             }
             if ui.button("Move to Trash").clicked() {
-                actions.push(Action::Trash(vec![path.clone()]));
+                actions.push(Action::Trash(targets.clone()));
                 ui.close();
             }
             if ui.button("Properties").clicked() {

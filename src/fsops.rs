@@ -265,20 +265,32 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// Copy a file or a whole directory tree.
+///
+/// Symlinks are copied as links (never followed), directory permissions are
+/// restored after their contents, and special files (sockets, FIFOs, device
+/// nodes) are refused instead of hanging the copy.
 pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
+    let kind = meta.file_type();
+    if kind.is_dir() {
         fs::create_dir_all(dst)?;
         for item in fs::read_dir(src)? {
             let item = item?;
             copy_recursive(&item.path(), &dst.join(item.file_name()))?;
         }
-    } else if meta.file_type().is_symlink() {
+        // after the children, so a read-only source directory can still be filled
+        let _ = fs::set_permissions(dst, meta.permissions());
+    } else if kind.is_symlink() {
         let target = fs::read_link(src)?;
         let _ = fs::remove_file(dst);
         std::os::unix::fs::symlink(target, dst)?;
-    } else {
+    } else if kind.is_file() {
         fs::copy(src, dst)?;
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot copy special file {}", src.display()),
+        ));
     }
     Ok(())
 }
@@ -304,24 +316,44 @@ pub fn unique_dest(dir: &Path, name: &str) -> PathBuf {
 /// Paste copied/cut paths into `target_dir`.
 pub fn paste(paths: &[PathBuf], target_dir: &Path, cut: bool) -> io::Result<Vec<PathBuf>> {
     let mut done = Vec::new();
+    let target_canon = fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
     for src in paths {
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unnamed".to_string());
         let dst = unique_dest(target_dir, &name);
-        if cut {
+
+        // Refuse to copy a directory into itself (or a subdirectory): the
+        // walk would otherwise recurse into the destination forever.
+        if let Ok(src_canon) = fs::canonicalize(src) {
+            if src_canon.is_dir()
+                && target_canon != src_canon
+                && target_canon.starts_with(&src_canon)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("cannot copy {} into itself", src.display()),
+                ));
+            }
+        }
+
+        let result = if cut {
             match fs::rename(src, &dst) {
-                Ok(()) => {}
-                Err(_) => {
-                    copy_recursive(src, &dst)?;
-                    let _ = remove_any(src);
-                }
+                Ok(()) => Ok(()),
+                Err(_) => copy_recursive(src, &dst).and_then(|()| remove_any(src)),
             }
         } else {
-            copy_recursive(src, &dst)?;
+            copy_recursive(src, &dst)
+        };
+        match result {
+            Ok(()) => done.push(dst),
+            Err(err) => {
+                // never leave a half-copied tree behind
+                let _ = remove_any(&dst);
+                return Err(err);
+            }
         }
-        done.push(dst);
     }
     Ok(done)
 }
@@ -441,6 +473,43 @@ mod tests {
         paste(std::slice::from_ref(&f), &dst, true).unwrap();
         assert!(!f.exists());
         assert!(dst.join("note (1).txt").exists());
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn refuses_copy_into_itself() {
+        let src = tmpdir("selfcopy");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), "x").unwrap();
+        let result = paste(std::slice::from_ref(&src), &src.join("sub"), false);
+        assert!(result.is_err());
+        assert!(!src.join("sub").join(src.file_name().unwrap()).exists());
+        fs::remove_dir_all(&src).unwrap();
+    }
+
+    #[test]
+    fn refuses_special_files() {
+        let src = tmpdir("special");
+        let sock = src.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let dst = tmpdir("specialdst");
+        assert!(copy_recursive(&sock, &dst.join("s.sock")).is_err());
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&dst).unwrap();
+    }
+
+    #[test]
+    fn preserves_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tmpdir("dirmode");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let dst = tmpdir("dirmodedst");
+        let target = dst.join("copy");
+        copy_recursive(&src, &target).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&src).unwrap();
         fs::remove_dir_all(&dst).unwrap();
     }

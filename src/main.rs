@@ -1027,6 +1027,23 @@ impl FileManager {
                 .primary()
                 .and_then(|p| visible.iter().position(|e| e.path == p));
             for event in events {
+                if !text_focus {
+                    match &event {
+                        egui::Event::Copy => {
+                            actions.push(Action::Copy(tab.selected_paths(), false));
+                            continue;
+                        }
+                        egui::Event::Cut => {
+                            actions.push(Action::Copy(tab.selected_paths(), true));
+                            continue;
+                        }
+                        egui::Event::Paste(_) => {
+                            actions.push(Action::Paste);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let egui::Event::Key {
                     key,
                     pressed: true,
@@ -1427,7 +1444,8 @@ impl FileManager {
                     if selected { Color32::WHITE } else { palette.leaf },
                     tex.clone(),
                 );
-                if ui.selectable_label(selected, &label).clicked() {
+                let text = RichText::new(&label).color(if selected { Color32::WHITE } else { palette.fg });
+                if ui.selectable_label(selected, text).clicked() {
                     actions.push(Action::Navigate(path.clone()));
                 }
             });
@@ -1443,7 +1461,8 @@ impl FileManager {
                     if selected { Color32::WHITE } else { palette.leaf },
                     tex.clone(),
                 );
-                if ui.selectable_label(selected, "Trash").clicked() {
+                let text = RichText::new("Trash").color(if selected { Color32::WHITE } else { palette.fg });
+                if ui.selectable_label(selected, text).clicked() {
                     actions.push(Action::Navigate(trash.clone()));
                 }
             });
@@ -1467,7 +1486,8 @@ impl FileManager {
                     if selected { Color32::WHITE } else { palette.leaf },
                     tex.clone(),
                 );
-                if ui.selectable_label(selected, &label).clicked() {
+                let text = RichText::new(&label).color(if selected { Color32::WHITE } else { palette.fg });
+                if ui.selectable_label(selected, text).clicked() {
                     actions.push(Action::Navigate(b.clone()));
                 }
                 if ui.small_button("×").on_hover_text("Remove bookmark").clicked() {
@@ -1498,8 +1518,10 @@ impl FileManager {
                         if selected { Color32::WHITE } else { palette.leaf },
                         tex.clone(),
                     );
+                    let text = RichText::new(truncate(&dev.label, 18))
+                        .color(if selected { Color32::WHITE } else { palette.fg });
                     let resp = ui
-                        .selectable_label(selected, truncate(&dev.label, 18))
+                        .selectable_label(selected, text)
                         .on_hover_text(format!("{} · {} · {}", dev.path, dev.fstype, dev.size));
                     if resp.clicked() {
                         match &dev.mountpoint {

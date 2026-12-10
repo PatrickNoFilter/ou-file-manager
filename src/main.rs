@@ -667,7 +667,7 @@ enum Action {
 
 struct FileManager {
     palette: Palette,
-    was_focused: bool,
+    theme_watch: ou_theme::ThemeWatcher,
     tabs: Vec<Tab>,
     active: usize,
     show_hidden: bool,
@@ -704,7 +704,7 @@ impl FileManager {
         cc.egui_ctx.set_style(style);
         Self {
             palette,
-            was_focused: true,
+            theme_watch: ou_theme::ThemeWatcher::new(),
             tabs: vec![Tab::new(home_dir())],
             active: 0,
             show_hidden: false,
@@ -2126,13 +2126,13 @@ impl FileManager {
 
 impl eframe::App for FileManager {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let focused = ctx.input(|i| i.focused);
-        if focused && !self.was_focused {
-            self.palette = Palette::detect();
-            self.palette.apply(ctx);
-            self.icons.reload(&icons::detect_icon_theme_name());
+        if let Some(palette) = self.theme_watch.poll() {
+            if palette.bg != self.palette.bg {
+                self.palette = palette;
+                self.palette.apply(ctx);
+                self.icons.reload(&icons::detect_icon_theme_name());
+            }
         }
-        self.was_focused = focused;
         self.poll_watch();
         self.watch_dir();
         if let Some(job) = &mut self.job {

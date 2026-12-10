@@ -420,6 +420,8 @@ struct Tab {
     editing_path: bool,
     focus_search: bool,
     focus_path: bool,
+    search_id: Option<egui::Id>,
+    path_id: Option<egui::Id>,
 }
 
 impl Tab {
@@ -440,6 +442,8 @@ impl Tab {
             editing_path: false,
             focus_search: false,
             focus_path: false,
+            search_id: None,
+            path_id: None,
         };
         tab.load(false, SortKey::Name, true);
         tab
@@ -1017,7 +1021,10 @@ impl FileManager {
         if self.dialog.is_some() {
             return;
         }
-        let text_focus = self.tab().editing_path || ctx.memory(|m| m.focused().is_some());
+        let focused = ctx.memory(|m| m.focused());
+        let tab = self.tab();
+        let text_focus = tab.editing_path
+            || (focused.is_some() && (focused == tab.search_id || focused == tab.path_id));
         let events = ctx.input(|i| i.events.clone());
         let mut actions: Vec<Action> = Vec::new();
         {
@@ -1292,6 +1299,7 @@ impl FileManager {
                         .desired_width(f32::INFINITY)
                         .hint_text("path"),
                 );
+                tab.path_id = Some(resp.id);
                 if tab.focus_path {
                     resp.request_focus();
                     tab.focus_path = false;
@@ -1339,6 +1347,7 @@ impl FileManager {
                     .hint_text("Search")
                     .desired_width(140.0),
             );
+            tab.search_id = Some(search.id);
             if tab.focus_search {
                 search.request_focus();
                 tab.focus_search = false;

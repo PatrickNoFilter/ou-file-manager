@@ -692,6 +692,7 @@ struct FileManager {
     devices_started: Option<Instant>,
     props_rx: Option<std::sync::mpsc::Receiver<FileInfo>>,
     job: Option<CopyJob>,
+    pending_clipboard: Option<String>,
     devices: Vec<Device>,
     devices_at: Option<Instant>,
     pending_mount: Option<(String, Instant)>,
@@ -729,6 +730,7 @@ impl FileManager {
             devices_started: None,
             props_rx: None,
             job: None,
+            pending_clipboard: None,
             devices: Vec::new(),
             devices_at: None,
             pending_mount: None,
@@ -866,6 +868,15 @@ impl FileManager {
             }
             Action::Copy(paths, cut) => {
                 if !paths.is_empty() {
+                    // also put the paths in the X clipboard: egui only emits a
+                    // Paste event when the system clipboard is not empty
+                    self.pending_clipboard = Some(
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
                     self.clipboard = Some(Clipboard { paths, cut });
                 }
             }
@@ -2268,6 +2279,9 @@ impl eframe::App for FileManager {
 
         for action in actions {
             self.apply(action);
+        }
+        if let Some(text) = self.pending_clipboard.take() {
+            ctx.copy_text(text);
         }
         if self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));

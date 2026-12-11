@@ -16,6 +16,7 @@ pub struct Entry {
     pub is_symlink: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
 }
 
 impl Entry {
@@ -25,6 +26,7 @@ impl Entry {
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        let accessed = meta.as_ref().and_then(|m| m.accessed().ok());
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -36,6 +38,7 @@ impl Entry {
             is_symlink,
             size,
             modified,
+            accessed,
         }
     }
 }

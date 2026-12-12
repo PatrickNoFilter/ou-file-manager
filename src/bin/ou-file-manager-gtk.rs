@@ -226,6 +226,20 @@ fn mode_string(mode: u32) -> String {
     out
 }
 
+/// Short classification used by the "File type" sort: the extension, or a
+/// generic bucket for folders and extensionless files.
+fn type_key(entry: &FsEntry) -> String {
+    if entry.is_dir {
+        return "0-folder".into();
+    }
+    entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_else(|| "1-file".into())
+}
+
 fn entry_icon(entry: &FsEntry) -> &'static str {
     if entry.is_dir {
         return "folder";
@@ -286,12 +300,22 @@ enum ViewMode {
     Compact,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SortKey {
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
 struct State {
     tabs: Vec<TabState>,
     active: usize,
     show_hidden: bool,
     recursive: bool,
     view: ViewMode,
+    sort: SortKey,
+    sort_desc: bool,
     clipboard: Option<(Vec<PathBuf>, bool)>,
 }
 
@@ -346,6 +370,8 @@ impl App {
                 show_hidden: false,
                 recursive: false,
                 view: ViewMode::Details,
+                sort: SortKey::Name,
+                sort_desc: false,
                 clipboard: None,
             }),
             list: ListBox::new(),
@@ -458,6 +484,47 @@ impl App {
             });
         }
         header.pack_end(&view);
+
+        // sort menu: name, date modified, file type or size
+        let sort_button = MenuButton::new();
+        sort_button.set_image(Some(&Image::from_icon_name(
+            Some("view-sort-ascending-symbolic"),
+            gtk::IconSize::Button,
+        )));
+        sort_button.set_tooltip_text(Some("Sort"));
+        let sort_menu = Menu::new();
+        let name_item = gtk::RadioMenuItem::with_label("Name");
+        let date_item = gtk::RadioMenuItem::with_label_from_widget(&name_item, Some("Date modified"));
+        let type_item = gtk::RadioMenuItem::with_label_from_widget(&name_item, Some("File type"));
+        let size_item = gtk::RadioMenuItem::with_label_from_widget(&name_item, Some("Size"));
+        let desc_item = gtk::CheckMenuItem::with_label("Descending");
+        name_item.set_active(true);
+        for (item, key) in [
+            (&name_item, SortKey::Name),
+            (&date_item, SortKey::Modified),
+            (&type_item, SortKey::Type),
+            (&size_item, SortKey::Size),
+        ] {
+            let app2 = app.clone();
+            item.connect_toggled(move |item| {
+                if item.is_active() {
+                    app2.state.borrow_mut().sort = key;
+                    app2.load();
+                }
+            });
+            sort_menu.append(item);
+        }
+        {
+            let app2 = app.clone();
+            desc_item.connect_toggled(move |item| {
+                app2.state.borrow_mut().sort_desc = item.is_active();
+                app2.load();
+            });
+            sort_menu.append(&desc_item);
+        }
+        sort_menu.show_all();
+        sort_button.set_popup(Some(&sort_menu));
+        header.pack_end(&sort_button);
 
         let recursive = gtk::CheckButton::with_label("Subfolders");
         {
@@ -1041,20 +1108,45 @@ impl App {
                 .filter(|e| query.is_empty() || e.name.to_lowercase().contains(&query))
                 .collect()
         };
-        for row in self.list.children() {
-            self.list.remove(&row);
+        {
+            let state = self.state.borrow();
+            let (key, desc) = (state.sort, state.sort_desc);
+            let mut entries = entries;
+            entries.sort_by(|a, b| {
+                use std::cmp::Ordering as Cmp;
+                // folders always come first, then the chosen key
+                let folder = b.is_dir.cmp(&a.is_dir);
+                if folder != Cmp::Equal {
+                    return folder;
+                }
+                let order = match key {
+                    SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    SortKey::Modified => a.modified.cmp(&b.modified),
+                    SortKey::Type => type_key(a).cmp(&type_key(b)),
+                    SortKey::Size => a.size.cmp(&b.size),
+                };
+                let order = order.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                if desc {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+            for row in self.list.children() {
+                self.list.remove(&row);
+            }
+            for entry in &entries {
+                self.list.add(&self.build_row(entry));
+            }
+            self.columns
+                .set_visible(self.state.borrow().view == ViewMode::Details);
+            *self.dir_stamp.borrow_mut() =
+                std::fs::metadata(&cwd).ok().and_then(|m| m.modified().ok());
+            self.path_entry.set_text(&cwd.display().to_string());
+            self.status.set_text(&format!("{} items", entries.len()));
+            *self.rows.borrow_mut() = entries;
+            self.list.show_all();
         }
-        for entry in &entries {
-            self.list.add(&self.build_row(entry));
-        }
-        self.columns
-            .set_visible(self.state.borrow().view == ViewMode::Details);
-        *self.dir_stamp.borrow_mut() =
-            std::fs::metadata(&cwd).ok().and_then(|m| m.modified().ok());
-        self.path_entry.set_text(&cwd.display().to_string());
-        self.status.set_text(&format!("{} items", entries.len()));
-        *self.rows.borrow_mut() = entries;
-        self.list.show_all();
     }
 
     fn build_row(self: &Rc<Self>, entry: &FsEntry) -> ListBoxRow {

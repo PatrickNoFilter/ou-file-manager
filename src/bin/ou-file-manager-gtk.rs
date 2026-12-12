@@ -240,6 +240,99 @@ fn type_key(entry: &FsEntry) -> String {
         .unwrap_or_else(|| "1-file".into())
 }
 
+fn trash_root() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(".local/share/Trash")
+}
+
+fn in_trash(path: &std::path::Path) -> bool {
+    path.starts_with(trash_root().join("files"))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Put a trashed file back where it came from, using its `.trashinfo`.
+fn restore_from_trash(path: &std::path::Path) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or("not a trash entry")?;
+    let mut info_name = name.to_os_string();
+    info_name.push(".trashinfo");
+    let info = trash_root().join("info").join(info_name);
+    let text = std::fs::read_to_string(&info)
+        .map_err(|e| format!("cannot read {}: {e}", info.display()))?;
+    let original = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Path="))
+        .map(percent_decode)
+        .ok_or("trash info has no original path")?;
+    let mut target = PathBuf::from(original);
+    if target.exists() {
+        let parent = target.parent().map(PathBuf::from).unwrap_or_default();
+        let stem = target
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ext = target.extension().map(|s| s.to_string_lossy().into_owned());
+        for n in 1..1000 {
+            let candidate = match &ext {
+                Some(ext) => parent.join(format!("{stem}.{n}.{ext}")),
+                None => parent.join(format!("{stem}.{n}")),
+            };
+            if !candidate.exists() {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::rename(path, &target).or_else(|_| {
+        // different filesystem: copy, then drop the trashed copy
+        fsops::copy_recursive(path, &target)?;
+        fsops::remove_any(path)
+    }).map_err(|e| format!("cannot restore: {e}"))?;
+    let _ = std::fs::remove_file(&info);
+    Ok(target)
+}
+
+fn purge_trash() -> Result<(), String> {
+    let root = trash_root();
+    for sub in ["files", "info"] {
+        let dir = root.join(sub);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            fsops::remove_any(&entry.path())
+                .map_err(|e| format!("cannot remove {}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn entry_icon(entry: &FsEntry) -> &'static str {
     if entry.is_dir {
         return "folder";
@@ -630,6 +723,10 @@ impl App {
                     let app = app2.clone();
                     add("Refresh", Box::new(move || app.load()));
                 }
+                if in_trash(&cwd) {
+                    let app = app2.clone();
+                    add("Empty Trash…", Box::new(move || app.empty_trash()));
+                }
                 {
                     let dir = cwd.clone();
                     add(
@@ -848,6 +945,11 @@ impl App {
         header("Places");
         for (label, path) in fsops::places() {
             add(&label, "folder", Some(path), false, self.clone());
+        }
+        {
+            let files = trash_root().join("files");
+            let _ = std::fs::create_dir_all(&files);
+            add("Trash", "user-trash", Some(files), false, self.clone());
         }
 
         header("Bookmarks");
@@ -1310,7 +1412,7 @@ impl App {
             let path = path.clone();
             add("Open", Box::new(move || app.open(&path)));
         }
-        {
+        if !in_trash(&path) {
             let app = self.clone();
             let path = path.clone();
             add("Rename…", Box::new(move || app.rename(&path)));
@@ -1323,12 +1425,10 @@ impl App {
                 Box::new(move || app.set_clipboard(targets.clone(), false)),
             );
         }
-        {
+        if !in_trash(&path) {
             let app = self.clone();
             let targets = targets.clone();
             add("Cut", Box::new(move || app.set_clipboard(targets.clone(), true)));
-        }
-        {
             let app = self.clone();
             add("Paste", Box::new(move || app.paste()));
         }
@@ -1360,7 +1460,22 @@ impl App {
                 }),
             );
         }
-        {
+        if in_trash(&path) {
+            let app = self.clone();
+            let targets = targets.clone();
+            add(
+                "Restore",
+                Box::new(move || {
+                    for path in &targets {
+                        if let Err(e) = restore_from_trash(path) {
+                            app.show_error(&e);
+                            break;
+                        }
+                    }
+                    app.load();
+                }),
+            );
+        } else {
             let app = self.clone();
             let targets = targets.clone();
             add(
@@ -1493,9 +1608,16 @@ impl App {
         }
         match keyval {
             k::Delete => {
+                let trashed = in_trash(&self.active_tab().cwd);
                 let mut failed = None;
                 for entry in self.selected_all() {
-                    if let Err(e) = fsops::move_to_trash(&entry.path) {
+                    // inside the trash, Delete means "delete for good"
+                    let result = if trashed {
+                        fsops::remove_any(&entry.path).map_err(|e| e.to_string())
+                    } else {
+                        fsops::move_to_trash(&entry.path)
+                    };
+                    if let Err(e) = result {
                         failed = Some(e);
                         break;
                     }
@@ -1718,6 +1840,27 @@ impl App {
         });
     }
 
+    fn empty_trash(self: &Rc<Self>) {
+        let dialog = gtk::MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL,
+            gtk::MessageType::Warning,
+            gtk::ButtonsType::OkCancel,
+            "Delete everything in the trash permanently?",
+        );
+        let app = self.clone();
+        dialog.connect_response(move |dialog, response| {
+            if response == gtk::ResponseType::Ok {
+                if let Err(e) = purge_trash() {
+                    app.show_error(&e);
+                }
+                app.load();
+            }
+            dialog.close();
+        });
+        dialog.show_all();
+    }
+
     fn properties(self: &Rc<Self>, path: &PathBuf) {
         // metadata can take a while on a slow mount: compute it off the UI thread
         let (tx, rx) = std::sync::mpsc::channel::<FileInfo>();
@@ -1863,4 +2006,17 @@ fn main() {
         }
     });
     application.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn decodes_trash_info_paths() {
+        assert_eq!(percent_decode("/home/me/a%20file.txt"), "/home/me/a file.txt");
+        assert_eq!(percent_decode("/home/me/100%25.txt"), "/home/me/100%.txt");
+        assert_eq!(percent_decode("/plain/path"), "/plain/path");
+        assert_eq!(percent_decode("/broken%2"), "/broken%2");
+    }
 }

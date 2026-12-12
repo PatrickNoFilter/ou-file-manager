@@ -402,8 +402,7 @@ enum SortKey {
 }
 
 struct State {
-    tabs: Vec<TabState>,
-    active: usize,
+    tab: TabState,
     show_hidden: bool,
     recursive: bool,
     view: ViewMode,
@@ -421,8 +420,6 @@ struct App {
     dir_stamp: RefCell<Option<SystemTime>>,
     watch_rx: RefCell<Option<std::sync::mpsc::Receiver<(PathBuf, Option<SystemTime>)>>>,
     watch_busy: RefCell<bool>,
-    notebook: gtk::Notebook,
-    tab_labels: RefCell<Vec<Label>>,
     state: RefCell<State>,
     list: ListBox,
     path_entry: Entry,
@@ -455,11 +452,18 @@ impl App {
             dir_stamp: RefCell::new(None),
             watch_rx: RefCell::new(None),
             watch_busy: RefCell::new(false),
-            notebook: gtk::Notebook::new(),
-            tab_labels: RefCell::new(Vec::new()),
             state: RefCell::new(State {
-                tabs: Vec::new(),
-                active: 0,
+                tab: {
+                    let home = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    TabState {
+                        cwd: home.clone(),
+                        history: vec![home],
+                        index: 0,
+                        search: String::new(),
+                    }
+                },
                 show_hidden: false,
                 recursive: false,
                 view: ViewMode::Details,
@@ -550,14 +554,6 @@ impl App {
         menu.show_all();
         menu_button.set_popup(Some(&menu));
         header.pack_end(&menu_button);
-
-        let new_tab = Button::from_icon_name(Some("tab-new-symbolic"), gtk::IconSize::Button);
-        new_tab.set_tooltip_text(Some("New tab"));
-        {
-            let app2 = app.clone();
-            new_tab.connect_clicked(move |_| app2.add_tab());
-        }
-        header.pack_start(&new_tab);
 
         let view = gtk::ComboBoxText::new();
         view.append(Some("details"), "Details");
@@ -651,22 +647,6 @@ impl App {
         }
 
         let root = GtkBox::new(Orientation::Vertical, 0);
-        app.notebook.set_scrollable(true);
-        app.notebook.set_show_border(false);
-        {
-            let app2 = app.clone();
-            app.notebook.connect_switch_page(move |_, _, page| {
-                if page as usize >= app2.state.borrow().tabs.len() {
-                    return;
-                }
-                app2.state.borrow_mut().active = page as usize;
-                let tab = app2.active_tab();
-                app2.search.set_text(&tab.search);
-                app2.path_entry.set_text(&tab.cwd.display().to_string());
-                app2.load();
-            });
-        }
-        root.pack_start(&app.notebook, false, false, 0);
         let path_bar = GtkBox::new(Orientation::Horizontal, 4);
         path_bar.set_border_width(4);
         path_bar.pack_start(&app.path_entry, true, true, 0);
@@ -881,8 +861,8 @@ impl App {
             });
         }
         window.show_all();
-        app.add_tab();
         app.rebuild_sidebar();
+        app.load();
         app
     }
 
@@ -1026,37 +1006,11 @@ impl App {
     }
 
     fn active_tab(&self) -> TabState {
-        let home = self.home();
-        let state = self.state.borrow();
-        state.tabs.get(state.active).cloned().unwrap_or(TabState {
-            cwd: home.clone(),
-            history: vec![home],
-            index: 0,
-            search: String::new(),
-        })
+        self.state.borrow().tab.clone()
     }
 
     fn update_tab(&self, f: impl FnOnce(&mut TabState)) {
-        let mut state = self.state.borrow_mut();
-        let active = state.active;
-        if let Some(tab) = state.tabs.get_mut(active) {
-            f(tab);
-        }
-    }
-
-    fn update_tab_label(&self) {
-        let name = {
-            let state = self.state.borrow();
-            let tab = &state.tabs[state.active];
-            tab.cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "/".to_string())
-        };
-        let labels = self.tab_labels.borrow();
-        if let Some(label) = labels.get(self.state.borrow().active) {
-            label.set_text(&name);
-        }
+        f(&mut self.state.borrow_mut().tab);
     }
 
     fn navigate(self: &Rc<Self>, path: PathBuf) {
@@ -1081,65 +1035,8 @@ impl App {
         });
         if changed {
             self.search.set_text("");
-            self.update_tab_label();
             self.load();
         }
-    }
-
-    fn add_tab(self: &Rc<Self>) {
-        let home = self.home();
-        let label = Label::new(Some("Home"));
-        let close = Button::from_icon_name(Some("window-close-symbolic"), gtk::IconSize::Menu);
-        close.set_relief(gtk::ReliefStyle::None);
-        let label_box = GtkBox::new(Orientation::Horizontal, 4);
-        label_box.pack_start(&label, true, true, 0);
-        label_box.pack_start(&close, false, false, 0);
-        let page = GtkBox::new(Orientation::Vertical, 0);
-        let index = self.notebook.append_page(&page, Some(&label_box));
-        self.tab_labels.borrow_mut().push(label);
-        {
-            let app = self.clone();
-            let page = page.clone();
-            close.connect_clicked(move |_| {
-                if let Some(number) = app.notebook.page_num(&page) {
-                    app.close_tab(number);
-                }
-            });
-        }
-        {
-            let mut state = self.state.borrow_mut();
-            state.tabs.push(TabState {
-                cwd: home.clone(),
-                history: vec![home],
-                index: 0,
-                search: String::new(),
-            });
-            state.active = state.tabs.len() - 1;
-        }
-        self.notebook.set_current_page(Some(index));
-        self.notebook.show_all();
-        self.search.set_text("");
-        self.update_tab_label();
-        self.load();
-    }
-
-    fn close_tab(self: &Rc<Self>, index: u32) {
-        if self.state.borrow().tabs.len() <= 1 {
-            return;
-        }
-        self.notebook.remove_page(Some(index));
-        self.tab_labels.borrow_mut().remove(index as usize);
-        {
-            let mut state = self.state.borrow_mut();
-            state.tabs.remove(index as usize);
-            if state.active >= state.tabs.len() {
-                state.active = state.tabs.len() - 1;
-            }
-        }
-        let tab = self.active_tab();
-        self.search.set_text(&tab.search);
-        self.path_entry.set_text(&tab.cwd.display().to_string());
-        self.load();
     }
 
     fn move_history(self: &Rc<Self>, delta: isize) {
@@ -1154,7 +1051,6 @@ impl App {
             moved = true;
         });
         if moved {
-            self.update_tab_label();
             self.load();
         }
     }
@@ -1183,12 +1079,9 @@ impl App {
     }
 
     fn load(self: &Rc<Self>) {
-        if self.state.borrow().tabs.is_empty() {
-            return;
-        }
         let (cwd, hidden, query) = {
             let state = self.state.borrow();
-            let tab = &state.tabs[state.active];
+            let tab = &state.tab;
             (
                 tab.cwd.clone(),
                 state.show_hidden,
@@ -1546,27 +1439,8 @@ impl App {
             }
         }
         let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
-        let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
         let keyval = event.keyval();
         use gdk::keys::constants as k;
-        if ctrl && shift && keyval == k::t {
-            self.add_tab();
-            return glib::Propagation::Stop;
-        }
-        if ctrl && shift && keyval == k::w {
-            if let Some(page) = self.notebook.current_page() {
-                self.close_tab(page);
-            }
-            return glib::Propagation::Stop;
-        }
-        if ctrl && keyval == k::Tab {
-            let count = self.state.borrow().tabs.len() as u32;
-            if count > 1 {
-                let current = self.notebook.current_page().unwrap_or(0);
-                self.notebook.set_current_page(Some((current + 1) % count));
-            }
-            return glib::Propagation::Stop;
-        }
         if ctrl {
             match keyval {
                 k::c => {

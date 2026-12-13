@@ -430,7 +430,7 @@ struct App {
 }
 
 impl App {
-    fn new(application: &Application) -> Rc<Self> {
+    fn new(application: &Application, start: Option<PathBuf>) -> Rc<Self> {
         let window = ApplicationWindow::builder()
             .application(application)
             .title("OU File Manager")
@@ -478,6 +478,21 @@ impl App {
             rows: RefCell::new(Vec::new()),
             job: RefCell::new(None),
         });
+
+        // optional path argument: "ou-file-manager /some/folder"
+        if let Some(start) = start {
+            let start = if start.is_dir() {
+                start
+            } else {
+                start.parent().map(PathBuf::from).unwrap_or(start)
+            };
+            if start.is_dir() {
+                let mut state = app.state.borrow_mut();
+                state.tab.cwd = start.clone();
+                state.tab.history = vec![start];
+                state.tab.index = 0;
+            }
+        }
 
         for (icon, tip) in [
             ("go-previous-symbolic", "Back"),
@@ -1864,11 +1879,16 @@ impl App {
 }
 
 fn main() {
+    // first existing path argument, if any; GTK must not parse it itself
+    let start = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.exists());
     let application = Application::builder()
         .application_id("org.oulinux.FileManagerGtk")
         .build();
-    application.connect_activate(|application| {
-        let app = App::new(application);
+    application.connect_activate(move |application| {
+        let app = App::new(application, start.clone());
         // testing hook: open the Properties dialog straight away
         if let Some(path) = std::env::var_os("OU_FM_PROPERTIES") {
             let app2 = app.clone();
@@ -1879,7 +1899,7 @@ fn main() {
             });
         }
     });
-    application.run();
+    application.run_with_args(&["ou-file-manager"]);
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cargo build --release
 
-install -Dm755 "$TARGET/$PKG" "$STAGE/usr/bin/$PKG"
+install -Dm755 "$TARGET/$PKG-gtk" "$STAGE/usr/bin/$PKG"
+install -Dm755 "$TARGET/$PKG" "$STAGE/usr/bin/$PKG-egui"
 install -Dm644 "$PKG.desktop" "$STAGE/usr/share/applications/$PKG.desktop"
 install -Dm644 LICENSE "$STAGE/usr/share/doc/$PKG/copyright"
 mkdir -p "$STAGE/DEBIAN"
@@ -25,10 +26,12 @@ Architecture: $ARCH
 Maintainer: OU Linux <164853302+PatrickNoFilter@users.noreply.github.com>
 Section: x11
 Priority: optional
-Depends: libc6, libgcc-s1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxcursor1, libxrandr2, libxi6
+Depends: libc6, libgcc-s1, libgtk-3-0t64, libglib2.0-0t64, libgdk-pixbuf-2.0-0, libcairo2, libpango-1.0-0, libatk1.0-0t64, libx11-6
 Recommends: xdg-utils
 Description: OU File Manager - a Rust file manager for OU Linux
  A Thunar-inspired file manager built in Rust with the OU theme palette.
+ The default frontend is GTK3; the original egui build is installed as
+ ou-file-manager-egui.
 CONTROL
 
 mkdir -p "$DIST"
